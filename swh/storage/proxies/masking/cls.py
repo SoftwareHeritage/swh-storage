@@ -1,4 +1,4 @@
-# Copyright (C) 2024-2025  The Software Heritage developers
+# Copyright (C) 2024-2026  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import functools
 import inspect
 import itertools
+import time
 from typing import (
     Any,
     Callable,
@@ -421,18 +422,21 @@ class MaskingProxyStorage:
 
         return newf
 
-    RANDOM_ATTEMPTS = 5
+    ATTEMPTS_TIMEOUT = 5.0
 
     def _getter_random(self, method_name: str):
-        """Handles methods returning a random object. Try
-        :const:`RANDOM_ATTEMPTS` times for a non-masked object, and return it,
+        """Handles methods returning a random object. Try repeatedly for a non-masked
+        object and return it until :const:`ATTEMPTS_TIMEOUT` is reached,
         else return :const:`None`."""
 
         @functools.wraps(getattr(self.storage, method_name))
         def newf(*args, **kwargs):
             with masking_overhead_timer(method_name) as t:
                 method = getattr(self.storage, method_name)
-                for _ in range(self.RANDOM_ATTEMPTS):
+                deadline = time.monotonic() + self.ATTEMPTS_TIMEOUT
+                while True:
+                    if time.monotonic() >= deadline:
+                        return None
                     with t.inner():
                         result = method(*args, **kwargs)
 
@@ -441,6 +445,8 @@ class MaskingProxyStorage:
 
                     if not self._masked_result(method_name, result):
                         return result
+
+                    time.sleep(0.1)
 
         return newf
 
