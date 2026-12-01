@@ -128,9 +128,12 @@ class TestCassandraCli:
                 f"SELECT * FROM {swh_storage.keyspace}.test_table", []
             )
         finally:
-            swh_storage._cql_runner.execute_with_retries(
-                f"DROP TABLE {swh_storage.keyspace}.test_table", []
-            )
+            try:
+                swh_storage._cql_runner.execute_with_retries(
+                    f"DROP TABLE {swh_storage.keyspace}.test_table", []
+                )
+            except Exception:
+                pass
 
     def test_upgrade_all_from_v2_9(self, swh_storage, invoke, mocker):
         """Tests upgrading from v2.9.x, which did not have a 'migrations' table."""
