@@ -1,16 +1,21 @@
-# Copyright (C) 2019-2025  The Software Heritage developers
+# Copyright (C) 2019-2026  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
 
+import atexit
 import datetime
 from functools import partial
 import os
+import re
 import resource
+import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
+from typing import List, Optional
 import uuid
 
 from cassandra.auth import PlainTextAuthProvider
@@ -80,6 +85,29 @@ def _free_port():
     return port
 
 
+def _java_major_version() -> Optional[int]:
+    java_bins: List[Optional[str]] = []
+    if "JAVA_HOME" in os.environ:
+        java_bins.append(f'{os.environ["JAVA_HOME"].rstrip("/")}/bin/java')
+    java_bins.append(shutil.which("java"))
+    for java_bin in java_bins:
+        if java_bin and os.access(java_bin, os.X_OK):
+            break
+    else:
+        raise EnvironmentError(
+            "Unable to find java executable. Check JAVA_HOME and PATH environment variables."
+        )
+    version = subprocess.check_output(
+        [java_bin, "-version"],
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    match = re.search(r'"(\d+\.\d+).*"', version)
+    if match:
+        return int(float(match.groups()[0]))
+    return None
+
+
 def _wait_for_peer(addr, port):
     wait_until = time.time() + 60
     while time.time() < wait_until:
@@ -92,6 +120,10 @@ def _wait_for_peer(addr, port):
             sock.close()
             return True
     return False
+
+
+def _kill_cassandra_cluster(pgrp):
+    os.killpg(pgrp, signal.SIGKILL)
 
 
 @pytest.fixture(scope="session")
@@ -164,9 +196,14 @@ def swh_storage_cassandra_cluster(tmpdir_factory, tmp_path_factory, session_uuid
         env = {
             "MAX_HEAP_SIZE": "300M",
             "HEAP_NEWSIZE": "50M",
-            "JVM_OPTS": "-Xlog:gc=error:file=%s/gc.log" % cassandra_log,
+            "JVM_OPTS": f"-Xlog:gc=error:file={cassandra_log}/gc.log",
             "CASSANDRA_LOG_DIR": cassandra_log,
         }
+
+        java_major_version = _java_major_version()
+        if java_major_version and java_major_version >= 17:
+            env["JVM_OPTS"] += " -Djava.security.manager=allow"
+
         if "JAVA_HOME" in os.environ:
             env["JAVA_HOME"] = os.environ["JAVA_HOME"]
 
@@ -215,8 +252,8 @@ def swh_storage_cassandra_cluster(tmpdir_factory, tmp_path_factory, session_uuid
                 ["127.0.0.1"],
                 port=native_transport_port,
                 auth_provider=auth_provider,
-                connect_timeout=30,
-                control_connection_timeout=30,
+                connect_timeout=60,
+                control_connection_timeout=60,
             ) as cluster:
 
                 session = None
@@ -228,6 +265,9 @@ def swh_storage_cassandra_cluster(tmpdir_factory, tmp_path_factory, session_uuid
                         time.sleep(1)
                         retry += 1
 
+        # ensure to kill cassandra cluster when test runner process exits
+        atexit.register(_kill_cassandra_cluster, os.getpgid(proc.pid))
+
         data = (["127.0.0.1"], native_transport_port)
 
     token: CleanupToken = yield data
@@ -238,12 +278,6 @@ def swh_storage_cassandra_cluster(tmpdir_factory, tmp_path_factory, session_uuid
         (root_tmp_dir / session_uuid).touch()
 
     if proc is not None:
-        if not listening or os.environ.get("SWH_CASSANDRA_LOG"):
-            debug_log_path = str(cassandra_log.join("debug.log"))
-            if os.path.exists(debug_log_path):
-                with open(debug_log_path) as fd:
-                    print(fd.read())
-
         if not listening:
             if proc.poll() is None:
                 raise Exception("cassandra process unexpectedly not listening.")
@@ -254,9 +288,11 @@ def swh_storage_cassandra_cluster(tmpdir_factory, tmp_path_factory, session_uuid
             # wait until all pytest-xdist workers executed their test suites
             time.sleep(1)
 
-        # kill cassandra process
-        pgrp = os.getpgid(proc.pid)
-        os.killpg(pgrp, signal.SIGKILL)
+        if not listening or os.environ.get("SWH_CASSANDRA_LOG"):
+            debug_log_path = str(cassandra_log.join("debug.log"))
+            if os.path.exists(debug_log_path):
+                with open(debug_log_path) as fd:
+                    print(fd.read(), file=sys.stderr)
 
 
 @pytest.fixture(scope="session")
@@ -266,7 +302,7 @@ def swh_storage_cassandra_keyspace(
     from swh.storage.cassandra import create_keyspace
     from swh.storage.cassandra.cql import CqlRunner
 
-    (hosts, port) = swh_storage_cassandra_cluster
+    hosts, port = swh_storage_cassandra_cluster
     keyspace = "test" + os.urandom(10).hex()
 
     cql_runner = CqlRunner(
@@ -291,9 +327,8 @@ def swh_storage_cassandra_backend_config(
     swh_storage_cassandra_keyspace,
     cassandra_auth_provider_config,
 ):
-    from swh.storage.cassandra.cql import CqlRunner, mark_all_migrations_completed
 
-    (hosts, port) = swh_storage_cassandra_cluster
+    hosts, port = swh_storage_cassandra_cluster
 
     keyspace = swh_storage_cassandra_keyspace
 
@@ -307,22 +342,14 @@ def swh_storage_cassandra_backend_config(
         auth_provider=cassandra_auth_provider_config,
     )
 
-    cql_runner = CqlRunner(
-        hosts,
-        keyspace,
-        port,
-        auth_provider=cassandra_auth_provider_config,
-        consistency_level="ONE",
-    )
-
-    mark_all_migrations_completed(cql_runner)
-
     yield storage_config
 
-    cql_runner._cluster.shutdown()
 
+_xdist_testrunuid = os.environ.get("PYTEST_XDIST_TESTRUNUID", "")
+_xdist_worker = os.environ.get("PYTEST_XDIST_WORKER", "")
 
 swh_storage_postgresql_proc = factories.postgresql_proc(
+    dbname=f"tests{_xdist_testrunuid}{_xdist_worker}",
     load=[
         partial(
             initialize_database_for_module,
@@ -385,13 +412,19 @@ def swh_storage_backend(swh_storage_backend_config):
         *datetime.date.today().isocalendar()[0:2]
     )
 
+    cassandra_backend = hasattr(backend, "_cql_runner") and hasattr(
+        backend._cql_runner, "_cluster"
+    )
+
+    if cassandra_backend:
+        from swh.storage.cassandra.cql import mark_all_migrations_completed
+
+        mark_all_migrations_completed(backend._cql_runner)
+
     yield storage
 
-    if hasattr(backend, "_cql_runner") and hasattr(backend._cql_runner, "_cluster"):
+    if cassandra_backend:
         from swh.storage.cassandra.schema import TABLES
-
-        for partition in backend.object_references_list_partitions():
-            backend.object_references_drop_partition(partition)
 
         keyspace = backend._keyspace
         for table in TABLES:

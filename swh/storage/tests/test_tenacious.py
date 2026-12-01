@@ -1,4 +1,4 @@
-# Copyright (C) 2020-2025 The Software Heritage developers
+# Copyright (C) 2020-2025  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -6,6 +6,8 @@
 from collections import Counter
 from contextlib import contextmanager
 import functools
+import logging
+import random
 from unittest.mock import patch
 
 import attr
@@ -462,3 +464,41 @@ def test_tenacious_proxy_storage_rate_limit(
         assert s.get(f"{object_type}:add:errors", 0) == 2
         in_memory.reset()
         tenacious.reset()
+
+
+def test_tenacious_proxy_storage_handle_hashcollisions(
+    swh_storage_postgresql_backend_config,
+    caplog,
+):
+    # we cannot easily use the in-memory backend here (aka a Cassandra storage
+    # using an in-memory cql backend) because it won't give reliable stats
+    # results, due to its non-atomic nature.
+    storage_config = {
+        "cls": "pipeline",
+        "steps": [
+            {"cls": "tenacious"},
+            swh_storage_postgresql_backend_config,
+        ],
+    }
+    caplog.set_level(logging.INFO, "swh.storage.proxies.tenacious")
+
+    storage = get_storage(**storage_config)
+
+    contents = [
+        attr.evolve(cnt, ctime=now()) for cnt in TEST_OBJECTS[Content.object_type]
+    ]
+    bad_contents = [attr.evolve(cnt, sha256=b"\x00" * 32) for cnt in contents]
+    # only collide on the last 3 contents of the list
+    insert_contents = contents + bad_contents[:3]
+    random.shuffle(insert_contents)
+
+    s = storage.content_add_metadata(insert_contents)
+    assert s == {"content:add": len(insert_contents)}
+
+    s = storage.content_add_metadata(contents)
+    # All duplicates, no insertions
+    assert s == {"content:add": 0}
+
+    s = storage.content_add_metadata(bad_contents)
+    # Three contents were already inserted
+    assert s == {"content:add": 17}

@@ -1,4 +1,4 @@
-# Copyright (C) 2019-2025  The Software Heritage developers
+# Copyright (C) 2019-2026  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -10,6 +10,7 @@ import functools
 import importlib
 import itertools
 import logging
+import os
 import random
 from typing import (
     TYPE_CHECKING,
@@ -28,9 +29,22 @@ from typing import (
     cast,
 )
 
-from cassandra import ConsistencyLevel, CoordinationFailure, ReadTimeout, WriteTimeout
+from cassandra import (
+    ConsistencyLevel,
+    CoordinationFailure,
+    OperationTimedOut,
+    ReadTimeout,
+    WriteTimeout,
+)
 from cassandra.auth import AuthProvider
-from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile, ResultSet
+from cassandra.cluster import (
+    EXEC_PROFILE_DEFAULT,
+    Cluster,
+    ConnectionShutdown,
+    ExecutionProfile,
+    NoHostAvailable,
+    ResultSet,
+)
 from cassandra.concurrent import execute_concurrent, execute_concurrent_with_args
 from cassandra.policies import DCAwareRoundRobinPolicy, TokenAwarePolicy
 from cassandra.query import BoundStatement, PreparedStatement, dict_factory
@@ -38,7 +52,7 @@ from cassandra.util import Date
 from mypy_extensions import NamedArg
 from tenacity import (
     retry,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     wait_random_exponential,
 )
@@ -90,16 +104,6 @@ from .model import (
 )
 from .schema import CREATE_TABLES_QUERIES, HASH_ALGORITHMS, OBJECT_REFERENCES_TEMPLATE
 
-PARTITION_KEY_RESTRICTION_MAX_SIZE = 100
-"""Maximum number of restrictions in a single query.
-Usually this is a very low number (eg. SELECT ... FROM ... WHERE x=?),
-but some queries can request arbitrarily many (eg. SELECT ... FROM ... WHERE x IN ?).
-
-This can cause performance issues, as the node getting the query need to
-coordinate with other nodes to get the complete results.
-See <https://github.com/scylladb/scylla/pull/4797> for details and rationale.
-"""
-
 BATCH_INSERT_MAX_SIZE = 1000
 
 
@@ -115,7 +119,7 @@ def _instantiate_auth_provider(configuration: Dict) -> AuthProvider:
             " in the auth_provider configuration section"
         )
 
-    (module_path, class_name) = cls.rsplit(".", 1)
+    module_path, class_name = cls.rsplit(".", 1)
     module = importlib.import_module(module_path, package=__package__)
     AuthProvider = getattr(module, class_name)
 
@@ -155,8 +159,7 @@ def create_keyspace(cql_runner: "CqlRunner", *, durable_writes=True) -> None:
                            'class' : 'SimpleStrategy',
                            'replication_factor' : 1
                        } %s;
-                    """
-        % (cql_runner.keyspace, extra_params),
+                    """ % (cql_runner.keyspace, extra_params),
         [],
     )
     cql_runner.execute_with_retries(f'USE "{cql_runner.keyspace}"', [])
@@ -190,6 +193,31 @@ def mark_all_migrations_completed(cql_runner: "CqlRunner") -> None:
     )
 
 
+MAX_RETRIES = 3
+
+
+def is_retryable_cassandra_exception(exception):
+    running_parallel_tests = os.environ.get("PYTEST_XDIST_WORKER_COUNT")
+    if running_parallel_tests and isinstance(exception, NoHostAvailable):
+        # retry NoHostAvailable related to timeouts when running tests in parallel
+        if not exception.errors:
+            # could not connect to any host, retry
+            return True
+        # only one local cassandra node when running tests
+        inner_exc = next(iter(exception.errors.values()))
+        # a timeout occurred, retry
+        return isinstance(inner_exc, (OperationTimedOut, ConnectionShutdown))
+    return isinstance(exception, (CoordinationFailure, OperationTimedOut))
+
+
+def cassandra_retry():
+    return retry(
+        wait=wait_random_exponential(multiplier=1, max=10),
+        stop=stop_after_attempt(MAX_RETRIES),
+        retry=retry_if_exception(is_retryable_cassandra_exception),
+    )
+
+
 TRet = TypeVar("TRet")
 
 
@@ -205,6 +233,7 @@ def _prepared_statement(
 
     def decorator(f: Callable[..., TRet]):
         @functools.wraps(f)
+        @cassandra_retry()
         def newf(self: "CqlRunner", *args, **kwargs) -> TRet:
             if f.__name__ not in self._prepared_statements:
                 statement: PreparedStatement = self._session.prepare(
@@ -279,6 +308,7 @@ def _prepared_select_statements(
 
     def decorator(f: Callable[..., TRet]):
         @functools.wraps(f)
+        @cassandra_retry()
         def newf(self: "CqlRunner", *args, **kwargs) -> TRet:
             if f.__name__ not in self._prepared_statements:
                 self._prepared_statements[f.__name__] = {
@@ -364,17 +394,9 @@ class CqlRunner:
         if auth_provider:
             auth_provider_impl = _instantiate_auth_provider(auth_provider)
         self.table_options = table_options or {}
-
-        self._cluster = Cluster(
-            hosts,
-            port=port,
-            auth_provider=auth_provider_impl,
-            execution_profiles=get_execution_profiles(consistency_level),
-            connect_timeout=30,
-            control_connection_timeout=30,
-        )
         self.keyspace = keyspace
-        self._session = self._cluster.connect()
+
+        self._connect(hosts, port, auth_provider_impl, consistency_level)
 
         # directly a PreparedStatement for methods decorated with
         # @_prepared_statements (and its wrappers, _prepared_insert_statement,
@@ -391,6 +413,18 @@ class CqlRunner:
         if hasattr(self, "_cluster"):
             self._cluster.shutdown()
 
+    @cassandra_retry()
+    def _connect(self, hosts, port, auth_provider_impl, consistency_level):
+        self._cluster = Cluster(
+            hosts,
+            port=port,
+            auth_provider=auth_provider_impl,
+            execution_profiles=get_execution_profiles(consistency_level),
+            connect_timeout=60,
+            control_connection_timeout=60,
+        )
+        self._session = self._cluster.connect()
+
     def register_user_types(self):
         self._cluster.register_user_type(
             self.keyspace, "microtimestamp_with_timezone", TimestampWithTimezone
@@ -402,13 +436,7 @@ class CqlRunner:
     # Common utility functions
     ##########################
 
-    MAX_RETRIES = 3
-
-    @retry(
-        wait=wait_random_exponential(multiplier=1, max=10),
-        stop=stop_after_attempt(MAX_RETRIES),
-        retry=retry_if_exception_type(CoordinationFailure),
-    )
+    @cassandra_retry()
     def _execute_with_retries_inner(
         self, statement, args: Optional[Sequence]
     ) -> ResultSet:
@@ -420,11 +448,7 @@ class CqlRunner:
         except (ReadTimeout, WriteTimeout) as e:
             raise QueryTimeout(*e.args) from None
 
-    @retry(
-        wait=wait_random_exponential(multiplier=1, max=10),
-        stop=stop_after_attempt(MAX_RETRIES),
-        retry=retry_if_exception_type(CoordinationFailure),
-    )
+    @cassandra_retry()
     def _execute_many_with_retries_inner(
         self, statement, args_list: Sequence[Tuple]
     ) -> Iterable[Dict[str, Any]]:
@@ -450,11 +474,7 @@ class CqlRunner:
             # Need to consume the generator to actually run the INSERTs
             pass
 
-    @retry(
-        wait=wait_random_exponential(multiplier=1, max=10),
-        stop=stop_after_attempt(MAX_RETRIES),
-        retry=retry_if_exception_type(CoordinationFailure),
-    )
+    @cassandra_retry()
     def _execute_many_statements_with_retries_inner(
         self,
         statements_and_parameters: Sequence[Tuple[Any, Tuple]],
@@ -582,19 +602,13 @@ class CqlRunner:
     # 'content' table
     ##########################
 
-    def _content_add_finalize(self, statement: BoundStatement) -> None:
-        """Returned currified by content_add_prepare, to be called when the
-        content row should be added to the primary table."""
-        self.execute_with_retries(statement, None)
-
     @_prepared_insert_statement(ContentRow)
     def content_add_prepare(
         self, content: ContentRow, *, statement
-    ) -> Tuple[int, Callable[[], None]]:
-        """Prepares insertion of a Content to the main 'content' table.
-        Returns a token (to be used in secondary tables), and a function to be
-        called to perform the insertion in the main table."""
-        statement = statement.bind(dataclasses.astuple(content))
+    ) -> Tuple[int, BoundStatement]:
+        """Returns the token of a content on the main table, so it can be inserted in
+        an index table before inserting to the main table"""
+        bound_statement = statement.bind(dataclasses.astuple(content))
 
         # Type used for hashing keys (usually, it will be
         # cassandra.metadata.Murmur3Token)
@@ -604,14 +618,19 @@ class CqlRunner:
         # "SELECT token({', '.join(ContentRow.PARTITION_KEY)}) FROM content WHERE ..."
         # after the row is inserted; but we need the token to insert in the
         # index tables *before* inserting to the main 'content' table
-        token = token_class.from_key(statement.routing_key).value
+        token = token_class.from_key(bound_statement.routing_key).value
         assert TOKEN_BEGIN <= token <= TOKEN_END
 
-        # Function to be called after the indexes contain their respective
-        # row
-        finalizer = functools.partial(self._content_add_finalize, statement)
+        return (token, bound_statement)
 
-        return (token, finalizer)
+    def content_add_finalize(self, statements: List[BoundStatement]) -> None:
+        if not statements:
+            return
+        for _ in self.execute_many_statements_with_retries(
+            [(statement, ()) for statement in statements]
+        ):
+            # consume the generator
+            pass
 
     @_prepared_select_statement(
         ContentRow, f"WHERE {' AND '.join(map('%s = ?'.__mod__, HASH_ALGORITHMS))}"
@@ -634,30 +653,27 @@ class CqlRunner:
     def content_missing_from_all_hashes(
         self, contents_hashes: List[TotalHashDict]
     ) -> Iterator[TotalHashDict]:
-        for group in grouper(contents_hashes, PARTITION_KEY_RESTRICTION_MAX_SIZE):
-            group = list(group)
-
-            # Get all contents that share a sha256 with one of the contents in the group
-            present = set(
-                self._content_get_hashes_from_sha256(
-                    [content["sha256"] for content in group]
-                )
+        # Get all contents that share a sha256 with one of the contents in the group
+        present = set(
+            self._content_get_hashes_from_sha256(
+                [content["sha256"] for content in contents_hashes]
             )
+        )
 
-            for content in group:
-                for algo in HASH_ALGORITHMS:
-                    assert content.get(algo) is not None, (
-                        "content_missing_from_all_hashes must not be called with "
-                        "partial hashes."
-                    )
-                if tuple(content.get(algo) for algo in HASH_ALGORITHMS) not in present:
-                    yield content
+        for content in contents_hashes:
+            for algo in HASH_ALGORITHMS:
+                assert content.get(algo) is not None, (
+                    "content_missing_from_all_hashes must not be called with "
+                    "partial hashes."
+                )
+            if tuple(content.get(algo) for algo in HASH_ALGORITHMS) not in present:
+                yield content
 
-    @_prepared_select_statement(ContentRow, "WHERE sha256 IN ?", HASH_ALGORITHMS)
+    @_prepared_select_statement(ContentRow, "WHERE sha256 = ?", HASH_ALGORITHMS)
     def _content_get_hashes_from_sha256(
         self, ids: List[bytes], *, statement
     ) -> Iterator[Tuple[bytes, bytes, bytes, bytes]]:
-        for row in self.execute_with_retries(statement, [ids]):
+        for row in self.execute_many_with_retries(statement, [(id,) for id in ids]):
             yield tuple(row[algo] for algo in HASH_ALGORITHMS)
 
     @_prepared_select_statement(
@@ -702,14 +718,20 @@ class CqlRunner:
     # 'content_by_*' tables
     ##########################
 
-    def content_index_add_one(self, algo: str, content: Content, token: int) -> None:
-        """Adds a row mapping content[algo] to the token of the Content in
-        the main 'content' table."""
+    def content_index_add_concurrent(
+        self, algo: str, contents: List[Tuple[int, Content]]
+    ) -> None:
+        """For each ``(token, content)`` in ``contents``, adds a row mapping content[algo] to
+        the token of the Content in the main 'content' table."""
         table = content_index_table_name(algo, skipped_content=False)
         query = f"""
             INSERT INTO {self.keyspace}.{table} ({algo}, target_token) VALUES (%s, %s)
         """
-        self.execute_with_retries(query, [content.get_hash(algo), token])
+        for _ in self.execute_many_with_retries(
+            query, [(content.get_hash(algo), token) for (token, content) in contents]
+        ):
+            # consume the generator
+            pass
 
     def content_get_tokens_from_single_algo(
         self, algo: str, hashes: List[bytes]
@@ -933,13 +955,13 @@ class CqlRunner:
                 # Fall back to inserting concurrently.
                 self.directory_entry_add_concurrent(entry_group_list)
 
-    @_prepared_select_statement(DirectoryEntryRow, "WHERE directory_id IN ?")
+    @_prepared_select_statement(DirectoryEntryRow, "WHERE directory_id = ?")
     def directory_entry_get(
-        self, directory_ids, *, statement
+        self, directory_id, *, statement
     ) -> Iterable[DirectoryEntryRow]:
         return map(
             DirectoryEntryRow.from_dict,
-            self.execute_with_retries(statement, [directory_ids]),
+            self.execute_with_retries(statement, [directory_id]),
         )
 
     @_prepared_select_statement(
@@ -1100,13 +1122,11 @@ class CqlRunner:
     def snapshot_branch_add_one(self, branch: SnapshotBranchRow, *, statement) -> None:
         self._add_one(statement, branch)
 
-    @_prepared_statement(
-        f"""
+    @_prepared_statement(f"""
         SELECT target_type
         FROM {{keyspace}}.{SnapshotBranchRow.TABLE}
         WHERE snapshot_id = ? AND name >= ?
-        """
-    )
+        """)
     def snapshot_count_branches_from_name(
         self, snapshot_id: Sha1Git, from_: bytes, *, statement
     ) -> Dict[Optional[str], int]:
@@ -1115,13 +1135,11 @@ class CqlRunner:
             for row in self.execute_with_retries(statement, [snapshot_id, from_])
         )
 
-    @_prepared_statement(
-        f"""
+    @_prepared_statement(f"""
         SELECT target_type
         FROM {{keyspace}}.{SnapshotBranchRow.TABLE}
         WHERE snapshot_id = ? AND name < ?
-        """
-    )
+        """)
     def snapshot_count_branches_before_name(
         self,
         snapshot_id: Sha1Git,
@@ -1250,13 +1268,11 @@ class CqlRunner:
     def origin_iter_all(self, *, statement) -> Iterable[OriginRow]:
         return map(OriginRow.from_dict, self.execute_with_retries(statement, []))
 
-    @_prepared_statement(
-        f"""
+    @_prepared_statement(f"""
         UPDATE {{keyspace}}.{OriginRow.TABLE}
         SET next_visit_id=?
         WHERE sha1 = ? IF next_visit_id<?
-        """
-    )
+        """)
     def origin_bump_next_visit_id(
         self, origin_url: str, visit_id: int, *, statement
     ) -> None:
@@ -1270,13 +1286,11 @@ class CqlRunner:
         assert len(rows) == 1  # TODO: error handling
         return rows[0]["next_visit_id"]
 
-    @_prepared_statement(
-        f"""
+    @_prepared_statement(f"""
         UPDATE {{keyspace}}.{OriginRow.TABLE}
         SET next_visit_id=?
         WHERE sha1 = ? IF next_visit_id=?
-        """
-    )
+        """)
     def origin_generate_unique_visit_id(self, origin_url: str, *, statement) -> int:
         origin_sha1 = hash_url(origin_url)
         next_id = self._origin_get_next_visit_id(origin_sha1)
@@ -1604,14 +1618,12 @@ class CqlRunner:
             for entry in self.execute_with_retries(statement, [target])
         )
 
-    @_prepared_statement(
-        """DELETE FROM {keyspace}.raw_extrinsic_metadata
+    @_prepared_statement("""DELETE FROM {keyspace}.raw_extrinsic_metadata
             WHERE target = ?
               AND authority_type = ?
               AND authority_url = ?
               AND discovery_date = ?
-              AND id = ?"""
-    )
+              AND id = ?""")
     def raw_extrinsic_metadata_delete(
         self,
         target,
@@ -1803,14 +1815,12 @@ class CqlRunner:
                     ):
                         yield extid
 
-    @_prepared_statement(
-        """DELETE FROM {keyspace}.extid
+    @_prepared_statement("""DELETE FROM {keyspace}.extid
             WHERE extid_type = ?
               AND extid = ?
               AND extid_version = ?
               AND target_type = ?
-              AND target = ?"""
-    )
+              AND target = ?""")
     def extid_delete(
         self,
         extid_type: str,
@@ -1846,11 +1856,9 @@ class CqlRunner:
             for row in self.execute_with_retries(statement, [target_type, target])
         )
 
-    @_prepared_statement(
-        """DELETE FROM {keyspace}.extid_by_target
+    @_prepared_statement("""DELETE FROM {keyspace}.extid_by_target
             WHERE target_type = ?
-              AND target = ?"""
-    )
+              AND target = ?""")
     def extid_delete_from_by_target_table(
         self, target_type: str, target: bytes, *, statement
     ) -> None:
@@ -1878,7 +1886,7 @@ class CqlRunner:
         if table_and_statement is None:
             refresh_table_cache = True
         else:
-            (table, statement) = table_and_statement
+            table, statement = table_and_statement
             refresh_table_cache = not (table.start <= Date(today) < table.end)
 
         # Update cached value _object_reference_current_table_and_statement
@@ -1978,7 +1986,7 @@ class CqlRunner:
     ) -> Tuple[datetime.date, datetime.date]:
         """Create the table of the object_references table for the given ISO
         ``year`` and ``week``."""
-        (year, week) = date
+        year, week = date
 
         # This date is guaranteed to be in week 1 by the ISO standard
         in_week1 = datetime.date(year=year, month=1, day=4)

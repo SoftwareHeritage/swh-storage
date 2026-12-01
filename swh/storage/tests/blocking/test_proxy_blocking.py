@@ -1,4 +1,4 @@
-# Copyright (C) 2024-2025 The Software Heritage developers
+# Copyright (C) 2024-2025  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -8,7 +8,7 @@ import functools
 import pytest
 
 from swh.storage.exc import BlockedOriginException
-from swh.storage.proxies.blocking import BlockingProxyStorage
+from swh.storage.proxies.blocking.cls import BlockingProxyStorage
 from swh.storage.proxies.blocking.db import BlockingState
 from swh.storage.tests.storage_data import StorageData
 from swh.storage.tests.test_in_memory import TestInMemoryStorage as _TestStorage

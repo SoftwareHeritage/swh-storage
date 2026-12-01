@@ -1,4 +1,4 @@
-# Copyright (C) 2020-2025 The Software Heritage developers
+# Copyright (C) 2020-2025  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -33,6 +33,10 @@ except ImportError:
 def model_object_dict_sanitizer(
     object_type: str, object_dict: Dict[str, Any]
 ) -> Dict[str, str]:
+    if object_type == "hash_colliding_content":
+        # Keep the data, and avoid copying the dict
+        return object_dict
+
     object_dict = object_dict.copy()
     if ModelObjectType(object_type) == Content.object_type:
         object_dict.pop("data", None)
@@ -76,6 +80,12 @@ class JournalWriter:
         if self.journal:
             raise NotImplementedError("content_update is not supported by the journal.")
 
+    def hash_colliding_content_add(self, contents: Iterable[Content]) -> None:
+        for content in contents:
+            if content.data is None:
+                raise ValueError("Hash Colliding contents require data")
+        self.write_additions("hash_colliding_content", contents)
+
     def content_add_metadata(self, contents: Iterable[Content]) -> None:
         self.content_add(contents)
 
@@ -118,3 +128,8 @@ class JournalWriter:
 
     def extid_add(self, extids: Iterable[ExtID]) -> None:
         self.write_additions("extid", extids)
+
+    def flush(self) -> None:
+        """Ensure journal writes are flushed"""
+        if self.journal:
+            self.journal.flush()

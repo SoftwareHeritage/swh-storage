@@ -1,12 +1,11 @@
-backports.entry_points_selectable
-cassandra-driver >= 3.19.0, != 3.21.0
-click
+cassandra-driver >= 3.29.3
+click != 8.2.1
 deprecated
 flask
 iso8601
 mypy_extensions
+packaging
 psycopg
-psycopg_pool
-redis
+psycopg_pool >= 3.1
+redis != 8.0.0  # https://github.com/redis/redis-py/issues/4086
 tenacity >= 8.4.2
-typing-extensions

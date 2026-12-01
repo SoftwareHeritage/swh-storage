@@ -1,4 +1,4 @@
-# Copyright (C) 2024-2025 The Software Heritage developers
+# Copyright (C) 2024-2025  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -6,7 +6,7 @@
 
 import pytest
 
-from swh.storage.proxies.blocking import BlockingProxyStorage
+from swh.storage.proxies.blocking.cls import BlockingProxyStorage
 from swh.storage.tests.test_in_memory import TestInMemoryStorage as _TestStorage
 
 # This simply test that without any blocked URL defined in the blocking proxy,

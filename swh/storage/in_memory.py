@@ -1,4 +1,4 @@
-# Copyright (C) 2015-2022  The Software Heritage developers
+# Copyright (C) 2015-2026  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -77,7 +77,8 @@ class Table(Generic[TRow]):
         self.data: Dict[int, Dict[Tuple, TRow]] = defaultdict(dict)
 
     def __repr__(self):
-        return f"<__module__.Table[{self.row_class.__name__}] object>"
+        cls = self.__class__
+        return f"<{cls.__module__}.{cls.__name__}[{self.row_class.__name__}] object>"
 
     def partition_key(self, row: Union[TRow, Dict[str, Any]]) -> Tuple:
         """Returns the partition key of a row (ie. the cells which get hashed
@@ -141,7 +142,7 @@ class Table(Generic[TRow]):
 
     def get_from_primary_key(self, primary_key: Tuple) -> Optional[TRow]:
         """Returns at most one row, from its primary key."""
-        (partition_key, clustering_key) = self.split_primary_key(primary_key)
+        partition_key, clustering_key = self.split_primary_key(primary_key)
 
         token = self.token(partition_key)
         partition = self.get_partition(token)
@@ -167,29 +168,31 @@ class Table(Generic[TRow]):
 
 
 class InMemoryCqlRunner:
+    _Table: Type[Table] = Table
+
     def __init__(self):
-        self._contents = Table(ContentRow)
+        self._contents = self._Table(ContentRow)
         self._content_indexes = defaultdict(lambda: defaultdict(set))
-        self._skipped_contents = Table(ContentRow)
+        self._skipped_contents = self._Table(ContentRow)
         self._skipped_content_indexes = defaultdict(lambda: defaultdict(set))
-        self._directories = Table(DirectoryRow)
-        self._directory_entries = Table(DirectoryEntryRow)
-        self._revisions = Table(RevisionRow)
-        self._revision_parents = Table(RevisionParentRow)
-        self._releases = Table(ReleaseRow)
-        self._snapshots = Table(SnapshotRow)
-        self._snapshot_branches = Table(SnapshotBranchRow)
-        self._origins = Table(OriginRow)
-        self._origin_visits = Table(OriginVisitRow)
-        self._origin_visit_statuses = Table(OriginVisitStatusRow)
-        self._metadata_authorities = Table(MetadataAuthorityRow)
-        self._metadata_fetchers = Table(MetadataFetcherRow)
-        self._raw_extrinsic_metadata = Table(RawExtrinsicMetadataRow)
-        self._raw_extrinsic_metadata_by_id = Table(RawExtrinsicMetadataByIdRow)
-        self._extid = Table(ExtIDRow)
+        self._directories = self._Table(DirectoryRow)
+        self._directory_entries = self._Table(DirectoryEntryRow)
+        self._revisions = self._Table(RevisionRow)
+        self._revision_parents = self._Table(RevisionParentRow)
+        self._releases = self._Table(ReleaseRow)
+        self._snapshots = self._Table(SnapshotRow)
+        self._snapshot_branches = self._Table(SnapshotBranchRow)
+        self._origins = self._Table(OriginRow)
+        self._origin_visits = self._Table(OriginVisitRow)
+        self._origin_visit_statuses = self._Table(OriginVisitStatusRow)
+        self._metadata_authorities = self._Table(MetadataAuthorityRow)
+        self._metadata_fetchers = self._Table(MetadataFetcherRow)
+        self._raw_extrinsic_metadata = self._Table(RawExtrinsicMetadataRow)
+        self._raw_extrinsic_metadata_by_id = self._Table(RawExtrinsicMetadataByIdRow)
+        self._extid = self._Table(ExtIDRow)
         self._object_references = {}
         self._object_references_tables_lock = threading.Lock()
-        self._object_references_tables = Table(ObjectReferencesTableRow)
+        self._object_references_tables = self._Table(ObjectReferencesTableRow)
         self._stat_counters = defaultdict(int)
 
     def __getstate__(self):
@@ -227,12 +230,13 @@ class InMemoryCqlRunner:
     # 'content' table
     ##########################
 
-    def _content_add_finalize(self, content: ContentRow) -> None:
-        self._contents.insert(content)
-        self.increment_counter("content", 1)
+    def content_add_finalize(self, contents: List[ContentRow]) -> None:
+        for content in contents:
+            self._contents.insert(content)
+        self.increment_counter("content", len(contents))
 
     def content_add_prepare(self, content: ContentRow):
-        finalizer = functools.partial(self._content_add_finalize, content)
+        finalizer = content
         return (self._contents.token(self._contents.partition_key(content)), finalizer)
 
     def content_get_from_pk(
@@ -281,8 +285,11 @@ class InMemoryCqlRunner:
                 missing.append(id_)
         return missing
 
-    def content_index_add_one(self, algo: str, content: Content, token: int) -> None:
-        self._content_indexes[algo][content.get_hash(algo)].add(token)
+    def content_index_add_concurrent(
+        self, algo: str, contents: List[Tuple[int, Content]]
+    ) -> None:
+        for token, content in contents:
+            self._content_indexes[algo][content.get_hash(algo)].add(token)
 
     def content_get_tokens_from_single_algo(
         self, algo: str, hashes: List[bytes]
@@ -378,11 +385,8 @@ class InMemoryCqlRunner:
     def directory_entry_add_one(self, entry: DirectoryEntryRow) -> None:
         self._directory_entries.insert(entry)
 
-    def directory_entry_get(
-        self, directory_ids: List[Sha1Git]
-    ) -> Iterable[DirectoryEntryRow]:
-        for id_ in directory_ids:
-            yield from self._directory_entries.get_from_partition_key((id_,))
+    def directory_entry_get(self, directory_id: Sha1Git) -> Iterable[DirectoryEntryRow]:
+        yield from self._directory_entries.get_from_partition_key((directory_id,))
 
     def directory_entry_get_from_name(
         self, directory_id: Sha1Git, from_: bytes, limit: int
@@ -1022,7 +1026,7 @@ class InMemoryCqlRunner:
         self,
         date: Tuple[int, int],  # _prepared_insert_statement supports only one arg
     ) -> Tuple[datetime.date, datetime.date]:
-        (year, week) = date
+        year, week = date
 
         # This date is guaranteed to be in week 1 by the ISO standard
         in_week1 = datetime.date(year=year, month=1, day=4)
@@ -1041,7 +1045,7 @@ class InMemoryCqlRunner:
             end=Date(next_monday),  # ditto
         )
 
-        self._object_references[name] = Table(ObjectReferenceRow)
+        self._object_references[name] = self._Table(ObjectReferenceRow)
         self._object_references_tables.insert(row)
 
         return (monday, next_monday)
@@ -1056,7 +1060,12 @@ class InMemoryCqlRunner:
 class InMemoryStorage(CassandraStorage):
     _cql_runner: InMemoryCqlRunner  # type: ignore
 
-    def __init__(self, journal_writer=None):
+    def __init__(
+        self,
+        journal_writer: Optional[Dict[str, Any]] = None,
+        objstorage: Optional[Dict[str, Any]] = None,
+    ):
+        self.objstorage_config = objstorage if objstorage else {"cls": "memory"}
         self.reset()
         self.journal_writer = JournalWriter(journal_writer)
         self._allow_overwrite = False
@@ -1064,7 +1073,7 @@ class InMemoryStorage(CassandraStorage):
 
     def reset(self):
         self._cql_runner = InMemoryCqlRunner()
-        self.objstorage = ObjStorage(self, {"cls": "memory"})
+        self.objstorage = ObjStorage(self, self.objstorage_config)
 
     def check_config(self, *, check_write: bool) -> bool:
         return True

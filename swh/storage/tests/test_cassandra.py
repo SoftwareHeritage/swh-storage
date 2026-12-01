@@ -1,4 +1,4 @@
-# Copyright (C) 2018-2024  The Software Heritage developers
+# Copyright (C) 2018-2026  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -7,7 +7,9 @@ import dataclasses
 import datetime
 import itertools
 import re
+import time
 from typing import Any, Dict, List, Union
+from unittest.mock import patch
 
 import attr
 from cassandra.cluster import NoHostAvailable
@@ -129,16 +131,25 @@ def test_schema_matches_model():
         expected_lines.append(rf" PRIMARY KEY \(\({partition_key}\){clustering_key}\)")
         expected_lines.append(r"\) WITH")
 
+        statement = statements[table_name]
+        actual_lines = statement.split("\n")
+
         if table_name == "origin_visit_status":
             # we need to special-case this one
             expected_lines.append(r" CLUSTERING ORDER BY \(visit DESC, date DESC\)")
             expected_lines.append(r" AND comment = '.*'")
+            # remove the metadata field, it's about to leave but the column
+            # still exists in the table for now
+            actual_lines = [line for line in actual_lines if line != " metadata text,"]
         else:
+            if table_name == "revision":
+                # remove the metadata field, it's about to leave but the column
+                # still exists in the table for now
+                actual_lines = [
+                    line for line in actual_lines if line != " metadata text,"
+                ]
             expected_lines.append(r" comment = '.*'")
         expected_lines.append(r" {table_options};")
-
-        statement = statements[table_name]
-        actual_lines = statement.split("\n")
 
         mismatches.extend(
             (table_name, expected_line, actual_line)
@@ -205,15 +216,15 @@ class TestCassandraStorage(_TestStorage):
         are filtered-out when reading the main table.
         This test checks the content methods do filter out these collision.
         """
-        called = 0
+        cgtfsa_called = 0
 
         cont, cont2 = sample_data.contents[:2]
 
         # always return a token
         def mock_cgtfsa(algo, hashes):
-            nonlocal called
-            called += 1
-            assert algo in ("sha1", "sha1_git")
+            nonlocal cgtfsa_called
+            cgtfsa_called += 1
+            assert algo in HASH_ALGORITHMS
             return [123456]
 
         mocker.patch.object(
@@ -223,9 +234,11 @@ class TestCassandraStorage(_TestStorage):
         )
 
         # For all tokens, always return cont
+        cgft_called = 0
+
         def mock_cgft(tokens):
-            nonlocal called
-            called += 1
+            nonlocal cgft_called
+            cgft_called += 1
             return [
                 ContentRow(
                     length=10,
@@ -241,7 +254,8 @@ class TestCassandraStorage(_TestStorage):
 
         actual_result = swh_storage.content_add([cont2])
 
-        assert called == 4
+        assert (cgtfsa_called, cgft_called) == (4, 4)
+
         assert actual_result == {
             "content:add": 1,
             "content:add:bytes": cont2.length,
@@ -255,15 +269,15 @@ class TestCassandraStorage(_TestStorage):
         are filtered-out when reading the main table.
         This test checks the content methods do filter out these collisions.
         """
-        called = 0
+        cgtfsa_called = 0
 
         cont, cont2 = [attr.evolve(c, ctime=now()) for c in sample_data.contents[:2]]
 
         # always return a token
         def mock_cgtfsa(algo, hashes):
-            nonlocal called
-            called += 1
-            assert algo in ("sha1", "sha1_git")
+            nonlocal cgtfsa_called
+            cgtfsa_called += 1
+            assert algo in HASH_ALGORITHMS
             return [123456]
 
         mocker.patch.object(
@@ -275,9 +289,11 @@ class TestCassandraStorage(_TestStorage):
         # For all tokens, always return cont and cont2
         cols = list(set(cont.to_dict()) - {"data"})
 
+        cgft_called = 0
+
         def mock_cgft(tokens):
-            nonlocal called
-            called += 1
+            nonlocal cgft_called
+            cgft_called += 1
             return [
                 ContentRow(
                     **{col: getattr(cont, col) for col in cols},
@@ -290,10 +306,10 @@ class TestCassandraStorage(_TestStorage):
         )
 
         actual_result = swh_storage.content_get([cont.sha1])
-        assert called == 2
+        assert (cgtfsa_called, cgft_called) == (1, 1)
 
         # dropping extra column not returned
-        expected_cont = attr.evolve(cont, data=None)
+        expected_cont = cont.evolve(data=None)
 
         # but cont2 should be filtered out
         assert actual_result == [expected_cont]
@@ -304,14 +320,14 @@ class TestCassandraStorage(_TestStorage):
         are filtered-out when reading the main table.
         This test checks the content methods do filter out these collisions.
         """
-        called = 0
+        cgtfsa_called = 0
 
         cont, cont2 = [attr.evolve(c, ctime=now()) for c in sample_data.contents[:2]]
 
         # always return a token
         def mock_cgtfsa(algo, hashes):
-            nonlocal called
-            called += 1
+            nonlocal cgtfsa_called
+            cgtfsa_called += 1
             assert algo in ("sha1", "sha1_git")
             return [123456]
 
@@ -324,9 +340,11 @@ class TestCassandraStorage(_TestStorage):
         # For all tokens, always return cont and cont2
         cols = list(set(cont.to_dict()) - {"data"})
 
+        cgft_called = 0
+
         def mock_cgft(tokens):
-            nonlocal called
-            called += 1
+            nonlocal cgft_called
+            cgft_called += 1
             return [
                 ContentRow(**{col: getattr(cont, col) for col in cols})
                 for cont in [cont, cont2]
@@ -340,7 +358,7 @@ class TestCassandraStorage(_TestStorage):
 
         actual_result = swh_storage.content_find({"sha1": cont.sha1})
 
-        assert called == 2
+        assert cgtfsa_called, cgft_called == (1, 1)
 
         # but cont2 should be filtered out
         assert actual_result == [expected_content]
@@ -397,6 +415,68 @@ class TestCassandraStorage(_TestStorage):
         # as we duplicated the returned results, dropping duplicate should yield
         # the original length
         assert len(set(actual_results)) == len(sample_data.contents)
+
+    def test_content_add_metrics(self, swh_storage, sample_data):
+        def get_timings():
+            timings = {}
+            for call in mock_statsd.mock_calls:
+                _name, args, kwargs = call
+                metric_name, value = args
+                if metric_name == "swh_storage_content_add_suboperations_total":
+                    suboperation = kwargs["tags"]["suboperation"]
+                    assert (
+                        suboperation not in timings
+                    ), f"Duplicate timing for suboperation {suboperation}"
+                    timings[suboperation] = value
+
+            for suboperation, value in timings.items():
+                assert value > 0.0, (
+                    f"swh_storage_content_add_suboperations_total with "
+                    f"suboperation={suboperation} has nonpositive timing {value}"
+                )
+
+                assert value < insertion_time * 1000, (
+                    f"swh_storage_content_add_suboperations_total with "
+                    f"suboperation={suboperation} has excessively long timing {value} ms"
+                )
+
+            mock_statsd.reset_mock()
+            return timings
+
+        with patch("swh.storage.metrics.statsd.increment") as mock_statsd:
+            insertion_start_time = time.monotonic()
+            swh_storage.content_add([sample_data.content])
+            insertion_time = time.monotonic() - insertion_start_time
+
+        timings = get_timings()
+
+        assert set(timings) == {
+            "get_from_hashes",
+            "add_to_objstorage",
+            "add_to_journal",
+            "add_to_index_table",
+            "add_to_main_table",
+        }
+
+        value = sum(timings.values())
+        assert value < insertion_time * 1000, (
+            f"swh_storage_content_add_suboperations_total excessively "
+            f"long cumulated timing {value}"
+        )
+
+        # same content again, does not need to be inserted
+        with patch("swh.storage.metrics.statsd.increment") as mock_statsd:
+            insertion_start_time = time.monotonic()
+            swh_storage.content_add([sample_data.content])
+            insertion_time = time.monotonic() - insertion_start_time
+
+        timings = get_timings()
+
+        assert set(timings) == {
+            "get_from_hashes",
+            "add_to_objstorage",
+            "add_to_journal",
+        }
 
     @pytest.mark.skip("content_update is not yet implemented for Cassandra")
     def test_content_update(self):
@@ -510,7 +590,7 @@ class TestCassandraStorage(_TestStorage):
         # However, because they are inserted simultaneously, the backend may crash
         # before the last handful of entries; so we allow them to be missing
         # without failing the test (which would make it flaky).
-        entry_rows = swh_storage._cql_runner.directory_entry_get([directory.id])
+        entry_rows = swh_storage._cql_runner.directory_entry_get(directory.id)
         assert (
             {entry.name for entry in entries[0:-100]}
             <= {row.name for row in entry_rows}
@@ -728,14 +808,14 @@ def test_allow_overwrite(
 
     # Get two test objects
     if object_type == "directory":
-        (obj1, obj2, *_) = StorageData.directories
+        obj1, obj2, *_ = StorageData.directories
     elif object_type == "snapshot":
         # StorageData.snapshots[1] is the empty snapshot, which is the corner case
         # that makes this test succeed for the wrong reasons
         obj1 = StorageData.snapshot
         obj2 = StorageData.complete_snapshot
     else:
-        (obj1, obj2, *_) = getattr(StorageData, (object_type + "s"))
+        obj1, obj2, *_ = getattr(StorageData, (object_type + "s"))
 
     # Let's make both objects have the same hash, but different content
     obj1 = attr.evolve(obj1, id=obj2.id)

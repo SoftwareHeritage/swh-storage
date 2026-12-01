@@ -1,4 +1,4 @@
-# Copyright (C) 2015-2023  The Software Heritage developers
+# Copyright (C) 2015-2026  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -61,7 +61,6 @@ from swh.model.model import (
 )
 from swh.model.swhids import CoreSWHID, ExtendedObjectType, ExtendedSWHID, ObjectType
 from swh.storage.exc import (
-    HashCollision,
     NonRetryableException,
     QueryTimeout,
     StorageArgumentException,
@@ -81,12 +80,7 @@ from swh.storage.interface import (
     SnapshotBranchByNameResponse,
 )
 from swh.storage.objstorage import ObjStorage
-from swh.storage.utils import (
-    extract_collision_hash,
-    get_partition_bounds_bytes,
-    map_optional,
-    now,
-)
+from swh.storage.utils import get_partition_bounds_bytes, map_optional, now
 from swh.storage.writer import JournalWriter
 
 from . import converters
@@ -195,7 +189,7 @@ def _get_paginated_sha1_partition(
 
     assert get_id is not None  # to please mypy
 
-    (start, end) = get_partition_bounds_bytes(partition_id, nb_partitions, SHA1_SIZE)
+    start, end = get_partition_bounds_bytes(partition_id, nb_partitions, SHA1_SIZE)
     if page_token:
         start = hash_to_bytes(page_token)
     if end is None:
@@ -218,7 +212,7 @@ def _get_paginated_sha1_partition(
 class Storage:
     """SWH storage datastore proxy, encompassing DB and object storage"""
 
-    current_version: int = 193
+    current_version: int = 195
 
     def __init__(
         self,
@@ -268,6 +262,7 @@ class Storage:
                     conninfo=db,
                     min_size=min_pool_conns,
                     max_size=max_pool_conns,
+                    open=True,
                 )
                 self._db = None
             else:
@@ -358,7 +353,7 @@ class Storage:
             return hash
         return tuple([hash[k] for k in keys])
 
-    def _content_add_metadata(self, db, cur, content):
+    def _content_add_metadata(self, db, cur, content) -> int:
         """Add content to the postgresql database but not the object storage."""
         # create temporary table for metadata injection
         db.mktemp("content", cur)
@@ -368,31 +363,9 @@ class Storage:
         )
 
         # move metadata in place
-        try:
-            db.content_add_from_temp(cur)
-        except psycopg.IntegrityError as e:
-            if e.diag.sqlstate == "23505" and e.diag.table_name == "content":
-                message_detail = e.diag.message_detail
-                if message_detail:
-                    hash_name, hash_id = extract_collision_hash(message_detail)
-                    collision_contents_hashes = [
-                        c.hashes() for c in content if c.get_hash(hash_name) == hash_id
-                    ]
-                else:
-                    constraint_to_hash_name = {
-                        "content_pkey": "sha1",
-                        "content_sha1_git_idx": "sha1_git",
-                        "content_sha256_idx": "sha256",
-                    }
-                    hash_name = constraint_to_hash_name.get(e.diag.constraint_name)
-                    hash_id = None
-                    collision_contents_hashes = None
-
-                raise HashCollision(
-                    hash_name, hash_id, collision_contents_hashes
-                ) from None
-            else:
-                raise
+        contents_added = db.content_add_from_temp(cur)
+        # TODO: detect hash collisions and send them to the journal?
+        return contents_added
 
     def content_add(self, content: List[Content]) -> Dict[str, int]:
         ctime = now()
@@ -406,23 +379,12 @@ class Storage:
         #    read from the objstorage before we finished writing it
         objstorage_summary = self.objstorage.content_add(contents)
 
-        with self.db() as db:
-            with db.transaction() as cur:
-                missing = set(
-                    self.content_missing(
-                        [c.to_dict() for c in contents],
-                        key_hash="sha1_git",
-                        db=db,
-                        cur=cur,
-                    )
-                )
-                contents = [c for c in contents if c.sha1_git in missing]
-
-                self.journal_writer.content_add(contents)
-                self._content_add_metadata(db, cur, contents)
+        self.journal_writer.content_add(contents)
+        with self.db() as db, db.transaction() as cur:
+            added = self._content_add_metadata(db, cur, contents)
 
         return {
-            "content:add": len(contents),
+            "content:add": added,
             "content:add:bytes": objstorage_summary["content:add:bytes"],
         }
 
@@ -444,22 +406,10 @@ class Storage:
     def content_add_metadata(
         self, content: List[Content], *, db: Db, cur=None
     ) -> Dict[str, int]:
-        missing = set(
-            self.content_missing(
-                [c.to_dict() for c in content],
-                key_hash="sha1_git",
-                db=db,
-                cur=cur,
-            )
-        )
-        contents = [c for c in content if c.sha1_git in missing]
+        self.journal_writer.content_add_metadata(content)
+        added = self._content_add_metadata(db, cur, content)
 
-        self.journal_writer.content_add_metadata(contents)
-        self._content_add_metadata(db, cur, contents)
-
-        return {
-            "content:add": len(contents),
-        }
+        return {"content:add": added}
 
     def content_get_data(self, content: Union[HashDict, Sha1]) -> Optional[bytes]:
         # FIXME: Make this method support slicing the `data`
@@ -839,6 +789,10 @@ class Storage:
             revision for revision in revisions if revision.id in revisions_missing
         ]
 
+        if any([getattr(revision, "metadata") for revision in revisions_filtered]):
+            logger.warning(
+                "Revision should not have a metadata field any more; it will be ignored"
+            )
         self.journal_writer.revision_add(revisions_filtered)
 
         db_revisions_filtered = list(map(converters.revision_to_db, revisions_filtered))
@@ -1388,6 +1342,12 @@ class Storage:
         self, visit_status: OriginVisitStatus, db, cur
     ) -> None:
         """Add an origin visit status"""
+        if getattr(visit_status, "metadata"):
+            logger.warning(
+                "OriginVisitStatus should not have a metadata field any more; "
+                "it will be ignored"
+            )
+
         self.journal_writer.origin_visit_status_add([visit_status])
         db.origin_visit_status_add(visit_status, cur=cur)
 
@@ -1897,7 +1857,7 @@ class Storage:
         cur=None,
     ) -> PagedResult[RawExtrinsicMetadata]:
         if page_token:
-            (after_time, after_fetcher) = msgpack_loads(base64.b64decode(page_token))
+            after_time, after_fetcher = msgpack_loads(base64.b64decode(page_token))
             if after and after_time < after:
                 raise StorageArgumentException(
                     "page_token is inconsistent with the value of 'after'."

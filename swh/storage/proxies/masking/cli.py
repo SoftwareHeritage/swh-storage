@@ -97,15 +97,15 @@ def edit_message(prompt: str, extra_lines: List[str] = []):
     """Edit a message through click.edit() adding some extra context, filtering
     comments, and raising an exception on empty messages"""
 
-    message = (
+    message_base = (
         "\n\n"
         f"# {prompt}\n"
         "# Lines starting with “#” will be ignored. "
         "An empty message will abort the operation.\n"
     )
     if extra_lines:
-        message += "#\n# " + "\n# ".join(extra_lines)
-    message = click.edit(message)
+        message_base += "#\n# " + "\n# ".join(extra_lines)
+    message = click.edit(message_base)
     if message is None:
         raise EditAborted()
     message = "\n".join(
@@ -217,10 +217,8 @@ def list_requests(ctx: click.Context, include_cleared_requests: bool) -> None:
 
 class MaskedStateType(click.Choice):
     def __init__(self):
-        from .db import MaskedState
-
         super().__init__(
-            [format_masked_state(state) for state in MaskedState], case_sensitive=False
+            ["visible", "decision-pending", "restricted"], case_sensitive=False
         )
 
 

@@ -1,4 +1,4 @@
-# Copyright (C) 2015-2025  The Software Heritage developers
+# Copyright (C) 2015-2026  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -66,12 +66,7 @@ from swh.storage.interface import (
     StorageInterface,
 )
 from swh.storage.postgresql.storage import Storage as PostgreSQLStorage
-from swh.storage.utils import (
-    content_hex_hashes,
-    now,
-    remove_keys,
-    round_to_milliseconds,
-)
+from swh.storage.utils import now, remove_keys, round_to_milliseconds
 
 # list of hypothesis disabled health checks in some of the tests in TestStorage
 disabled_health_checks = []
@@ -80,6 +75,8 @@ if hasattr(HealthCheck, "function_scoped_fixture"):
     disabled_health_checks.append(HealthCheck.function_scoped_fixture)
 if hasattr(HealthCheck, "differing_executors"):
     disabled_health_checks.append(HealthCheck.differing_executors)
+if hasattr(HealthCheck, "large_base_example"):
+    disabled_health_checks.append(HealthCheck.large_base_example)
 # TODO: would probably require better fixes than just disabling this later health
 #       check...
 
@@ -207,8 +204,7 @@ class TestStorage:
         }
 
         assert (
-            swh_storage.content_get_data({"sha1": first_content.sha1})
-            == first_content.data
+            swh_storage.content_get_data(first_content.hashes()) == first_content.data
         )
 
         expected_cont = attr.evolve(first_content, data=None)
@@ -241,7 +237,9 @@ class TestStorage:
 
         expected_contents = [attr.evolve(content, data=None) for content in contents]
         assert (
-            swh_storage.content_get([content.sha1 for content in contents])
+            swh_storage.content_get(
+                [content.sha256 for content in contents], algo="sha256"
+            )
             == expected_contents
         )
         journal_contents = [
@@ -249,10 +247,22 @@ class TestStorage:
             for (obj_type, obj) in swh_storage.journal_writer.journal.objects
             if obj_type == "content"
         ]
-        assert len(journal_contents) == len(contents)
+
+        # PostgreSQL storage lets duplicate entries through to the journal. In
+        # practice this is not a problem as entries are filtered before being
+        # sent to storage, and deduplicated by kafka afterwards.
+        journal_has_duplicate = len(journal_contents) - len(contents)
+        assert journal_has_duplicate in (0, 1)
+
+        if journal_has_duplicate:
+            assert journal_contents[0].evolve(ctime=None) == journal_contents[1].evolve(
+                ctime=None
+            )
+            # Drop first duplicate object
+            journal_contents[:1] = []
+
         for obj, cont in zip(journal_contents, expected_contents):
-            obj = attr.evolve(obj, ctime=None)
-            assert obj == cont
+            assert obj.evolve(ctime=None) == cont
 
     def test_content_add__legacy(self, swh_storage, sample_data):
         """content_add() with a single sha1 as param instead of a dict"""
@@ -402,6 +412,12 @@ class TestStorage:
             "content:add:bytes": cont.length + cont2.length,
         }
 
+        if isinstance(swh_storage, InMemoryStorage) or not isinstance(
+            swh_storage, CassandraStorage
+        ):
+            swh_storage.refresh_stat_counters()
+            assert swh_storage.stat_counters()["content"] == 2
+
     def test_content_add_twice(self, swh_storage, sample_data):
         cont, cont2 = sample_data.contents[:2]
 
@@ -422,32 +438,40 @@ class TestStorage:
         assert len(swh_storage.content_find(cont.to_dict())) == 1
         assert len(swh_storage.content_find(cont2.to_dict())) == 1
 
-    def test_content_add_collision(self, swh_storage, sample_data):
-        cont1 = sample_data.content
+    @pytest.mark.parametrize("colliding_hash", sorted(DEFAULT_ALGORITHMS))
+    def test_content_add_collision(
+        self, swh_storage_backend, swh_storage, sample_data, colliding_hash
+    ):
+        objstorage_primary_hash = swh_storage_backend.objstorage.primary_hash
+        contents = sample_data.colliding_contents[colliding_hash]
 
-        # create (corrupted) content with same sha1{,_git} but != sha256
-        sha256_array = bytearray(cont1.sha256)
-        sha256_array[0] += 1
-        cont1b = attr.evolve(cont1, sha256=bytes(sha256_array))
+        res = swh_storage.content_add(contents)
+        assert res["content:add"] == len(contents)
+        if colliding_hash == objstorage_primary_hash:
+            assert res["content:add:bytes"] == contents[0].length
+        else:
+            assert res["content:add:bytes"] == 2 * contents[0].length
 
-        with pytest.raises(HashCollision) as cm:
-            swh_storage.content_add([cont1, cont1b])
+        if isinstance(swh_storage_backend, PostgreSQLStorage):
+            # PostgreSQL doesn't detect collisions anymore
+            assert "content:add:collision" not in res
+        else:
+            assert res["content:add:collision"] == 2
 
-        exc = cm.value
-        actual_algo = exc.algo
-        assert actual_algo in ["sha1", "sha1_git"]
-        actual_id = exc.hash_id
-        assert actual_id == getattr(cont1, actual_algo).hex()
-        collisions = exc.args[2]
-        assert len(collisions) == 2
-        assert collisions == [
-            content_hex_hashes(cont1.hashes()),
-            content_hex_hashes(cont1b.hashes()),
-        ]
-        assert exc.colliding_content_hashes() == [
-            cont1.hashes(),
-            cont1b.hashes(),
-        ]
+        for content in contents:
+            # Insertion with data overrides ctime
+            expected = content.evolve(ctime=None, data=None)
+            assert (
+                swh_storage.content_find(content.hashes())[0].evolve(ctime=None)
+                == expected
+            )
+            if colliding_hash == objstorage_primary_hash:
+                # We can only retrieve the contents for the first object inserted
+                assert (
+                    swh_storage.content_get_data(content.hashes()) == contents[0].data
+                )
+            else:
+                assert swh_storage.content_get_data(content.hashes()) == content.data
 
     def test_content_add_duplicate(self, swh_storage, sample_data):
         cont = sample_data.content
@@ -502,10 +526,19 @@ class TestStorage:
             for (obj_type, obj) in swh_storage.journal_writer.journal.objects
             if obj_type == "content"
         ]
-        assert len(journal_contents) == len(contents)
+        # PostgreSQL storage lets duplicate entries through to the journal. In
+        # practice this is not a problem as entries are filtered before being
+        # sent to storage, and deduplicated by kafka afterwards.
+        journal_has_duplicate = len(journal_contents) - len(contents)
+        assert journal_has_duplicate in (0, 1)
+
+        if journal_has_duplicate:
+            assert journal_contents[0] == journal_contents[1]
+            # Drop first duplicate object
+            journal_contents[:1] = []
+
         for obj, cont in zip(journal_contents, contents):
-            obj = attr.evolve(obj, ctime=None)
-            assert obj == cont
+            assert obj.evolve(ctime=None) == cont
 
     def test_content_add_metadata_different_input(self, swh_storage, sample_data):
         contents = sample_data.contents[:2]
@@ -517,32 +550,18 @@ class TestStorage:
             "content:add": 2,
         }
 
-    def test_content_add_metadata_collision(self, swh_storage, sample_data):
-        cont1 = attr.evolve(sample_data.content, data=None, ctime=now())
+    @pytest.mark.parametrize("colliding_hash", sorted(DEFAULT_ALGORITHMS))
+    def test_content_add_metadata_collision(
+        self, swh_storage, sample_data, colliding_hash
+    ):
+        contents = sample_data.colliding_contents[colliding_hash]
 
-        # create (corrupted) content with same sha1{,_git} but != sha256
-        sha1_git_array = bytearray(cont1.sha256)
-        sha1_git_array[0] += 1
-        cont1b = attr.evolve(cont1, sha256=bytes(sha1_git_array))
+        res = swh_storage.content_add_metadata(contents)
+        assert res == {"content:add": len(contents)}
 
-        with pytest.raises(HashCollision) as cm:
-            swh_storage.content_add_metadata([cont1, cont1b])
-
-        exc = cm.value
-        actual_algo = exc.algo
-        assert actual_algo in ["sha1", "sha1_git", "blake2s256"]
-        actual_id = exc.hash_id
-        assert actual_id == getattr(cont1, actual_algo).hex()
-        collisions = exc.args[2]
-        assert len(collisions) == 2
-        assert collisions == [
-            content_hex_hashes(cont1.hashes()),
-            content_hex_hashes(cont1b.hashes()),
-        ]
-        assert exc.colliding_content_hashes() == [
-            cont1.hashes(),
-            cont1b.hashes(),
-        ]
+        for content in contents:
+            expected = content.evolve(data=None)
+            assert swh_storage.content_find(content.hashes())[0] == expected
 
     def test_content_add_objstorage_first(
         self, swh_storage, swh_storage_backend, sample_data
@@ -1193,13 +1212,13 @@ class TestStorage:
         content, content2 = sample_data.contents[:2]
         swh_storage.content_add([content, content2])
         dir1, dir2, dir3 = sample_data.directories[:3]
+        dir4 = sample_data.directory7
 
-        dir_ids = [d.id for d in [dir1, dir2, dir3]]
+        dir_ids = [d.id for d in [dir1, dir2, dir3, dir4]]
         init_missing = set(swh_storage.directory_missing(dir_ids))
         assert init_missing == set(dir_ids)
 
-        actual_result = swh_storage.directory_add([dir1, dir2, dir3])
-        assert actual_result == {"directory:add": 3}
+        swh_storage.directory_add(sample_data.directories)
 
         # List directory containing one file
         actual_data = list(swh_storage.directory_ls(dir1.id, recursive=True))
@@ -1225,6 +1244,35 @@ class TestStorage:
 
         for data in actual_data:
             assert data in expected_data
+
+        actual_data = list(swh_storage.directory_ls(dir4.id, recursive=True))
+
+        # List directory containing three levels of sub-directories
+        expected_data = list(
+            itertools.chain(
+                transform_entries(swh_storage, dir4),
+                transform_entries(
+                    swh_storage, sample_data.directory5, prefix=b"subdir1/"
+                ),
+                transform_entries(
+                    swh_storage, sample_data.directory5, prefix=b"subdir2/"
+                ),
+                transform_entries(
+                    swh_storage, sample_data.directory4, prefix=b"subdir3/"
+                ),
+                transform_entries(
+                    swh_storage, sample_data.directory3, prefix=b"subdir3/subdir1/"
+                ),
+                transform_entries(
+                    swh_storage,
+                    sample_data.directory,
+                    prefix=b"subdir3/subdir1/subdir/",
+                ),
+            )
+        )
+
+        for data in actual_data:
+            assert data in expected_data, data
 
     def test_directory_ls_non_recursive(self, swh_storage, sample_data):
         # create consistent dataset regarding the directories we want to list
@@ -1526,6 +1574,28 @@ class TestStorage:
 
         assert swh_storage.revision_get([revision.id]) == [revision]
 
+    def test_revision_add_with_metadata(self, swh_storage, sample_data, caplog):
+        # This test will have to be removed when swh-model actually drops the
+        # metadata field. Using rev2 because the first is masked in
+        # test_proxy_masking, so the test would not pass.
+        revision = sample_data.revision2
+        revision_w_md = attr.evolve(revision, metadata={"foo": "bar"})
+
+        actual_result = swh_storage.revision_add([revision_w_md])
+        assert actual_result == {"revision:add": 1}
+
+        rev_from_storage = swh_storage.revision_get([revision_w_md.id])[0]
+        assert rev_from_storage.metadata is None
+        for record in caplog.records:
+            if (
+                record.getMessage()
+                == "Revision should not have a metadata field any more; it will be ignored"
+            ):
+                assert record.levelname == "WARNING"
+                break
+        else:
+            assert False, "Missing warning about metadata being ignored"
+
     def test_revision_add_no_seconds_rounding(self, swh_storage, sample_data):
         revision = sample_data.revision
 
@@ -1574,7 +1644,6 @@ class TestStorage:
             attr.evolve(
                 revision,
                 synthetic=False,
-                metadata=None,
                 author=(
                     None
                     if revision.author is None
@@ -1857,8 +1926,6 @@ class TestStorage:
             node = None
             if revision.extra_headers:
                 node = dict(revision.extra_headers).get(b"node")
-            if node is None and revision.metadata:
-                node = hash_to_bytes(revision.metadata.get("node"))
             return node
 
         swhids = [
@@ -2163,7 +2230,6 @@ class TestStorage:
             attr.evolve(
                 release,
                 synthetic=False,
-                metadata=None,
                 author=(
                     Person.from_fullname(release.author.fullname)
                     if release.author
@@ -2944,7 +3010,6 @@ class TestStorage:
             type=ov1.type,
             status="full",
             snapshot=sample_data.snapshot.id,
-            metadata={},
         )
 
         swh_storage.origin_visit_status_add([ovs2, ovs3])
@@ -3567,7 +3632,6 @@ class TestStorage:
             type=ov2.type,
             status="ongoing",
             snapshot=None,
-            metadata={"intrinsic": "something"},
         )
         stats = swh_storage.origin_visit_status_add([visit_status1, visit_status2])
         assert stats == {"origin_visit_status:add": 2}
@@ -3658,6 +3722,54 @@ class TestStorage:
 
         for obj in expected_objects:
             assert obj in actual_objects
+
+    def test_origin_visit_status_add_with_metadata(
+        self, swh_storage, sample_data, caplog
+    ):
+        # this test will have to be removed when swh-model actually drops the metadata field
+        origin = sample_data.origins[1]
+        swh_storage.origin_add([origin])
+
+        (ov,) = swh_storage.origin_visit_add(
+            [
+                OriginVisit(
+                    origin=origin.url,
+                    date=sample_data.date_visit1,
+                    type=sample_data.type_visit1,
+                ),
+            ]
+        )
+
+        ovs = OriginVisitStatus(
+            origin=ov.origin,
+            visit=ov.visit,
+            date=sample_data.date_visit1,
+            type=ov.type,
+            status="created",
+            snapshot=None,
+        )
+        ovs_w_md = attr.evolve(ovs, metadata={"foo": "bar"})
+
+        stats = swh_storage.origin_visit_status_add(
+            [
+                ovs_w_md,
+            ]
+        )
+        assert stats == {"origin_visit_status:add": 1}
+
+        ovs_from_storage = swh_storage.origin_visit_status_get(
+            origin=origin.url, visit=ov.visit
+        ).results[0]
+        assert ovs_from_storage.metadata is None
+        for record in caplog.records:
+            if record.getMessage() == (
+                "OriginVisitStatus should not have a metadata field any more; "
+                "it will be ignored"
+            ):
+                assert record.levelname == "WARNING"
+                break
+        else:
+            assert False, "Missing warning about metadata being ignored"
 
     def _setup_origin_visit_tests_data(self, swh_storage, sample_data):
         origin = sample_data.origin
@@ -3814,12 +3926,6 @@ class TestStorage:
         )
         swh_storage.origin_visit_add([visit2, visit3])
 
-        # when
-        visit1_metadata = {
-            "contents": 42,
-            "directories": 22,
-        }
-
         swh_storage.origin_visit_status_add(
             [
                 OriginVisitStatus(
@@ -3828,7 +3934,6 @@ class TestStorage:
                     date=now(),
                     status="full",
                     snapshot=snapshot.id,
-                    metadata=visit1_metadata,
                 )
             ]
         )
@@ -4162,7 +4267,7 @@ class TestStorage:
         origin = sample_data.origin
         swh_storage.origin_add([origin])
 
-        (date1, date2, date3, date4) = [
+        date1, date2, date3, date4 = [
             datetime.datetime(2021, 8, i, tzinfo=datetime.timezone.utc)
             for i in range(1, 5)
         ]
@@ -4306,7 +4411,6 @@ class TestStorage:
             type=ov2.type,
             status="full",
             snapshot=snapshot.id,
-            metadata={"something": "wicked"},
         )
 
         swh_storage.origin_visit_status_add([ovs1, ovs2, ovs3, ovs4])
@@ -4425,7 +4529,6 @@ class TestStorage:
                 "visit": ov1.visit,
                 "status": "created",
                 "snapshot": None,
-                "metadata": None,
             }
         )
         ovs2 = OriginVisitStatus.from_dict(
@@ -4435,7 +4538,6 @@ class TestStorage:
                 "type": ov1.type,
                 "visit": ov1.visit,
                 "status": "full",
-                "metadata": None,
                 "snapshot": empty_snapshot.id,
             }
         )
@@ -6361,25 +6463,21 @@ class TestStorage:
             @contextmanager
             def in_the_past():
                 with db_transaction(swh_storage_backend) as (db, cur):
-                    cur.execute(
-                        """
+                    cur.execute("""
                         ALTER TABLE object_references
                             ALTER COLUMN insertion_date
                             SET DEFAULT '2020-02-06'
-                        """
-                    )
+                        """)
 
                 try:
                     yield
                 finally:
                     with db_transaction(swh_storage_backend) as (db, cur):
-                        cur.execute(
-                            """
+                        cur.execute("""
                             ALTER TABLE object_references
                                 ALTER COLUMN insertion_date
                                 SET DEFAULT now()
-                            """
-                        )
+                            """)
 
         elif isinstance(swh_storage_backend, CassandraStorage):
 
