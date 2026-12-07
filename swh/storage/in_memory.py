@@ -278,12 +278,8 @@ class InMemoryCqlRunner:
     # 'content_by_*' tables
     ##########################
 
-    def content_missing_by_sha1_git(self, ids: List[bytes]) -> List[bytes]:
-        missing = []
-        for id_ in ids:
-            if id_ not in self._content_indexes["sha1_git"]:
-                missing.append(id_)
-        return missing
+    def content_missing_by_sha1_git(self, ids: List[bytes]) -> Iterable[bytes]:
+        yield from filter(lambda id_: id_ not in self._content_indexes["sha1_git"], ids)
 
     def content_index_add_concurrent(
         self, algo: str, contents: List[Tuple[int, Content]]
@@ -347,12 +343,10 @@ class InMemoryCqlRunner:
     # 'directory' table
     ##########################
 
-    def directory_missing(self, ids: List[bytes]) -> List[bytes]:
-        missing = []
-        for id_ in ids:
-            if self._directories.get_from_primary_key((id_,)) is None:
-                missing.append(id_)
-        return missing
+    def directory_missing(self, ids: List[bytes]) -> Iterable[bytes]:
+        yield from filter(
+            lambda id_: self._directories.get_from_primary_key((id_,)) is None, ids
+        )
 
     def directory_add_one(self, directory: DirectoryRow) -> None:
         self._directories.insert(directory)
@@ -406,11 +400,9 @@ class InMemoryCqlRunner:
     ##########################
 
     def revision_missing(self, ids: List[bytes]) -> Iterable[bytes]:
-        missing = []
-        for id_ in ids:
-            if self._revisions.get_from_primary_key((id_,)) is None:
-                missing.append(id_)
-        return missing
+        yield from filter(
+            lambda id_: self._revisions.get_from_primary_key((id_,)) is None, ids
+        )
 
     def revision_add_one(self, revision: RevisionRow) -> None:
         self._revisions.insert(revision)
@@ -461,12 +453,10 @@ class InMemoryCqlRunner:
     # 'release' table
     ##########################
 
-    def release_missing(self, ids: List[bytes]) -> List[bytes]:
-        missing = []
-        for id_ in ids:
-            if self._releases.get_from_primary_key((id_,)) is None:
-                missing.append(id_)
-        return missing
+    def release_missing(self, ids: List[bytes]) -> Iterable[bytes]:
+        yield from filter(
+            lambda id_: self._releases.get_from_primary_key((id_,)) is None, ids
+        )
 
     def release_add_one(self, release: ReleaseRow) -> None:
         self._releases.insert(release)
@@ -498,12 +488,10 @@ class InMemoryCqlRunner:
     # 'snapshot' table
     ##########################
 
-    def snapshot_missing(self, ids: List[bytes]) -> List[bytes]:
-        missing = []
-        for id_ in ids:
-            if self._snapshots.get_from_primary_key((id_,)) is None:
-                missing.append(id_)
-        return missing
+    def snapshot_missing(self, ids: List[bytes]) -> Iterable[bytes]:
+        yield from filter(
+            lambda id_: self._snapshots.get_from_primary_key((id_,)) is None, ids
+        )
 
     def snapshot_add_one(self, snapshot: SnapshotRow) -> None:
         self._snapshots.insert(snapshot)
