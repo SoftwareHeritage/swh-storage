@@ -866,8 +866,8 @@ class CqlRunner:
     ##########################
 
     @_prepared_exists_statement("directory")
-    def directory_missing(self, ids: List[bytes], *, statement) -> List[bytes]:
-        return self._missing(statement, ids)
+    def directory_missing(self, ids: List[bytes], *, statement) -> Iterable[bytes]:
+        yield from self._missing(statement, ids)
 
     @_prepared_insert_statement(DirectoryRow)
     def directory_add_one(self, directory: DirectoryRow, *, statement) -> None:
@@ -984,8 +984,8 @@ class CqlRunner:
     ##########################
 
     @_prepared_exists_statement("revision")
-    def revision_missing(self, ids: List[bytes], *, statement) -> List[bytes]:
-        return self._missing(statement, ids)
+    def revision_missing(self, ids: List[bytes], *, statement) -> Iterable[bytes]:
+        yield from self._missing(statement, ids)
 
     @_prepared_insert_statement(RevisionRow)
     def revision_add_one(self, revision: RevisionRow, *, statement) -> None:
@@ -1051,8 +1051,8 @@ class CqlRunner:
     ##########################
 
     @_prepared_exists_statement("release")
-    def release_missing(self, ids: List[bytes], *, statement) -> List[bytes]:
-        return self._missing(statement, ids)
+    def release_missing(self, ids: List[bytes], *, statement) -> Iterable[bytes]:
+        yield from self._missing(statement, ids)
 
     @_prepared_insert_statement(ReleaseRow)
     def release_add_one(self, release: ReleaseRow, *, statement) -> None:
@@ -1089,8 +1089,8 @@ class CqlRunner:
     ##########################
 
     @_prepared_exists_statement("snapshot")
-    def snapshot_missing(self, ids: List[bytes], *, statement) -> List[bytes]:
-        return self._missing(statement, ids)
+    def snapshot_missing(self, ids: List[bytes], *, statement) -> Iterable[bytes]:
+        yield from self._missing(statement, ids)
 
     @_prepared_insert_statement(SnapshotRow)
     def snapshot_add_one(self, snapshot: SnapshotRow, *, statement) -> None:

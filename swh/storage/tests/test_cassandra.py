@@ -599,7 +599,7 @@ class TestCassandraStorage(_TestStorage):
 
         # BUT, because not all the entries were written, the directory should
         # be considered not written.
-        assert swh_storage.directory_missing([directory.id]) == [directory.id]
+        assert list(swh_storage.directory_missing([directory.id])) == [directory.id]
         assert list(swh_storage.directory_ls(directory.id)) == []
         assert swh_storage.directory_get_entries(directory.id) is None
 
@@ -682,7 +682,7 @@ class TestCassandraStorage(_TestStorage):
 
         # BUT, because not all the branches were written, the snapshot should
         # be considered not written.
-        assert swh_storage.snapshot_missing([snapshot.id]) == [snapshot.id]
+        assert list(swh_storage.snapshot_missing([snapshot.id])) == [snapshot.id]
         assert swh_storage.snapshot_get(snapshot.id) is None
         assert swh_storage.snapshot_count_branches(snapshot.id) is None
         assert swh_storage.snapshot_get_branches(snapshot.id) is None
