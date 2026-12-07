@@ -785,7 +785,7 @@ class CassandraStorage:
         to_add = {d.id: d for d in directories}.values()
         if not self._allow_overwrite:
             # Filter out directories that are already inserted.
-            missing = self.directory_missing([dir_.id for dir_ in to_add])
+            missing = set(self.directory_missing([dir_.id for dir_ in to_add]))
             directories = [dir_ for dir_ in directories if dir_.id in missing]
 
         self.journal_writer.directory_add(directories)
@@ -894,7 +894,7 @@ class CassandraStorage:
     def directory_ls(
         self, directory: Sha1Git, recursive: bool = False
     ) -> Iterable[Dict[str, Any]]:
-        if self.directory_missing([directory]):
+        if list(self.directory_missing([directory])):
             return
 
         queue = deque([(b"", directory)])
@@ -933,7 +933,7 @@ class CassandraStorage:
         page_token: Optional[bytes] = None,
         limit: int = 1000,
     ) -> Optional[PagedResult[DirectoryEntry]]:
-        if self.directory_missing([directory_id]):
+        if list(self.directory_missing([directory_id])):
             return None
 
         entries_from: bytes = page_token or b""
@@ -988,7 +988,7 @@ class CassandraStorage:
         # Filter-out revisions already in the database
         if not self._allow_overwrite:
             to_add = {r.id: r for r in revisions}.values()
-            missing = self.revision_missing([rev.id for rev in to_add])
+            missing = set(self.revision_missing([rev.id for rev in to_add]))
             revisions = [rev for rev in revisions if rev.id in missing]
 
         if any([getattr(revision, "metadata") for revision in revisions]):
@@ -1208,7 +1208,7 @@ class CassandraStorage:
     def snapshot_add(self, snapshots: List[Snapshot]) -> Dict[str, int]:
         if not self._allow_overwrite:
             to_add = {s.id: s for s in snapshots}.values()
-            missing = self._cql_runner.snapshot_missing([snp.id for snp in to_add])
+            missing = set(self._cql_runner.snapshot_missing([snp.id for snp in to_add]))
             snapshots = [snp for snp in snapshots if snp.id in missing]
 
         for snapshot in snapshots:
@@ -1275,7 +1275,7 @@ class CassandraStorage:
         snapshot_id: Sha1Git,
         branch_name_exclude_prefix: Optional[bytes] = None,
     ) -> Optional[Dict[Optional[str], int]]:
-        if self._cql_runner.snapshot_missing([snapshot_id]):
+        if list(self._cql_runner.snapshot_missing([snapshot_id])):
             # Makes sure we don't fetch branches for a snapshot that is
             # being added.
             return None
@@ -1293,7 +1293,7 @@ class CassandraStorage:
         branch_name_include_substring: Optional[bytes] = None,
         branch_name_exclude_prefix: Optional[bytes] = None,
     ) -> Optional[PartialBranches]:
-        if self._cql_runner.snapshot_missing([snapshot_id]):
+        if list(self._cql_runner.snapshot_missing([snapshot_id])):
             # Makes sure we don't fetch branches for a snapshot that is
             # being added.
             return None
@@ -1378,7 +1378,7 @@ class CassandraStorage:
         follow_alias_chain: bool = True,
         max_alias_chain_length: int = 100,
     ) -> Optional[SnapshotBranchByNameResponse]:
-        if self._cql_runner.snapshot_missing([snapshot_id]):
+        if list(self._cql_runner.snapshot_missing([snapshot_id])):
             return None
 
         resolve_chain: List[bytes] = []

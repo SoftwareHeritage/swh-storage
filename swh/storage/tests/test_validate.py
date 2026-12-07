@@ -1,4 +1,4 @@
-# Copyright (C) 2019-2025  The Software Heritage developers
+# Copyright (C) 2019-2026  The Software Heritage developers
 # See the AUTHORS file at the top-level directory of this distribution
 # License: GNU General Public License version 3, or any later version
 # See top-level LICENSE file for more information
@@ -67,73 +67,85 @@ def test_validating_proxy_storage_directory(swh_storage, sample_data):
     sample_directory = sample_data.directory
     id_ = hash_to_hex(sample_directory.id)
 
-    assert swh_storage.directory_missing([sample_directory.id]) == [sample_directory.id]
+    assert list(swh_storage.directory_missing([sample_directory.id])) == [
+        sample_directory.id
+    ]
 
     with pytest.raises(StorageArgumentException, match=f"should be {id_}"):
         s = swh_storage.directory_add([attr.evolve(sample_directory, id=b"a" * 20)])
 
-    assert swh_storage.directory_missing([sample_directory.id]) == [sample_directory.id]
+    assert list(swh_storage.directory_missing([sample_directory.id])) == [
+        sample_directory.id
+    ]
 
     s = swh_storage.directory_add([sample_directory])
     assert s == {
         "directory:add": 1,
     }
 
-    assert swh_storage.directory_missing([sample_directory.id]) == []
+    assert list(swh_storage.directory_missing([sample_directory.id])) == []
 
 
 def test_validating_proxy_storage_revision(swh_storage, sample_data):
     sample_revision = sample_data.revision
     id_ = hash_to_hex(sample_revision.id)
 
-    assert swh_storage.revision_missing([sample_revision.id]) == [sample_revision.id]
+    assert list(swh_storage.revision_missing([sample_revision.id])) == [
+        sample_revision.id
+    ]
 
     with pytest.raises(StorageArgumentException, match=f"should be {id_}"):
         s = swh_storage.revision_add([attr.evolve(sample_revision, id=b"a" * 20)])
 
-    assert swh_storage.revision_missing([sample_revision.id]) == [sample_revision.id]
+    assert list(swh_storage.revision_missing([sample_revision.id])) == [
+        sample_revision.id
+    ]
 
     s = swh_storage.revision_add([sample_revision])
     assert s == {
         "revision:add": 1,
     }
 
-    assert swh_storage.revision_missing([sample_revision.id]) == []
+    assert list(swh_storage.revision_missing([sample_revision.id])) == []
 
 
 def test_validating_proxy_storage_release(swh_storage, sample_data):
     sample_release = sample_data.release
     id_ = hash_to_hex(sample_release.id)
 
-    assert swh_storage.release_missing([sample_release.id]) == [sample_release.id]
+    assert list(swh_storage.release_missing([sample_release.id])) == [sample_release.id]
 
     with pytest.raises(StorageArgumentException, match=f"should be {id_}"):
         s = swh_storage.release_add([attr.evolve(sample_release, id=b"a" * 20)])
 
-    assert swh_storage.release_missing([sample_release.id]) == [sample_release.id]
+    assert list(swh_storage.release_missing([sample_release.id])) == [sample_release.id]
 
     s = swh_storage.release_add([sample_release])
     assert s == {
         "release:add": 1,
     }
 
-    assert swh_storage.release_missing([sample_release.id]) == []
+    assert list(swh_storage.release_missing([sample_release.id])) == []
 
 
 def test_validating_proxy_storage_snapshot(swh_storage, sample_data):
     sample_snapshot = sample_data.snapshot
     id_ = hash_to_hex(sample_snapshot.id)
 
-    assert swh_storage.snapshot_missing([sample_snapshot.id]) == [sample_snapshot.id]
+    assert list(swh_storage.snapshot_missing([sample_snapshot.id])) == [
+        sample_snapshot.id
+    ]
 
     with pytest.raises(StorageArgumentException, match=f"should be {id_}"):
         s = swh_storage.snapshot_add([attr.evolve(sample_snapshot, id=b"a" * 20)])
 
-    assert swh_storage.snapshot_missing([sample_snapshot.id]) == [sample_snapshot.id]
+    assert list(swh_storage.snapshot_missing([sample_snapshot.id])) == [
+        sample_snapshot.id
+    ]
 
     s = swh_storage.snapshot_add([sample_snapshot])
     assert s == {
         "snapshot:add": 1,
     }
 
-    assert swh_storage.snapshot_missing([sample_snapshot.id]) == []
+    assert list(swh_storage.snapshot_missing([sample_snapshot.id])) == []
