@@ -282,7 +282,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("content/missing")
+    @remote_api_endpoint("content/missing", stream=True)
     def content_missing(
         self, contents: List[HashDict], key_hash: str = "sha1"
     ) -> Iterable[bytes]:
@@ -304,7 +304,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("content/missing/sha1")
+    @remote_api_endpoint("content/missing/sha1", stream=True)
     def content_missing_per_sha1(self, contents: List[bytes]) -> Iterable[bytes]:
         """List content missing from storage based only on sha1.
 
@@ -320,7 +320,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("content/missing/sha1_git")
+    @remote_api_endpoint("content/missing/sha1_git", stream=True)
     def content_missing_per_sha1_git(
         self, contents: List[Sha1Git]
     ) -> Iterable[Sha1Git]:
@@ -424,7 +424,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("content/skipped/missing")
+    @remote_api_endpoint("content/skipped/missing", stream=True)
     def skipped_content_missing(
         self, contents: List[Dict[str, Any]]
     ) -> Iterable[Dict[str, Any]]:
@@ -472,7 +472,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("directory/missing")
+    @remote_api_endpoint("directory/missing", stream=True)
     def directory_missing(self, directories: List[Sha1Git]) -> Iterable[Sha1Git]:
         """List directories missing from storage.
 
@@ -485,7 +485,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("directory/ls")
+    @remote_api_endpoint("directory/ls", stream=True)
     def directory_ls(
         self, directory: Sha1Git, recursive: bool = False
     ) -> Iterable[Dict[str, Any]]:
@@ -645,7 +645,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("revision/missing")
+    @remote_api_endpoint("revision/missing", stream=True)
     def revision_missing(self, revisions: List[Sha1Git]) -> Iterable[Sha1Git]:
         """List revisions missing from storage
 
@@ -699,7 +699,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("revision/log")
+    @remote_api_endpoint("revision/log", stream=True)
     def revision_log(
         self,
         revisions: List[Sha1Git],
@@ -720,7 +720,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("revision/shortlog")
+    @remote_api_endpoint("revision/shortlog", stream=True)
     def revision_shortlog(
         self, revisions: List[Sha1Git], limit: Optional[int] = None
     ) -> Iterable[Optional[Tuple[Sha1Git, Tuple[Sha1Git, ...]]]]:
@@ -840,7 +840,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("release/missing")
+    @remote_api_endpoint("release/missing", stream=True)
     def release_missing(self, releases: List[Sha1Git]) -> Iterable[Sha1Git]:
         """List missing release ids from storage
 
@@ -941,7 +941,7 @@ class StorageInterface(Protocol):
         """
         ...
 
-    @remote_api_endpoint("snapshot/missing")
+    @remote_api_endpoint("snapshot/missing", stream=True)
     def snapshot_missing(self, snapshots: List[Sha1Git]) -> Iterable[Sha1Git]:
         """List snapshots missing from storage
 
